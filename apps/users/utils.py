@@ -3,8 +3,8 @@ import uuid
 from collections import defaultdict
 from datetime import datetime, time, timedelta
 
-from django.db.models import Count, Q, Sum
-from django.db.models.functions import TruncDate
+from django.db.models import Count, OuterRef, Q, Subquery, Sum
+from django.db.models.functions import Coalesce, TruncDate
 from django.utils import timezone
 
 from xloserver.constants import (
@@ -12,6 +12,7 @@ from xloserver.constants import (
     ACTIVITY_LEVEL_MIN_POINTS,
     ACTIVITY_POINT_ACTIONS,
     CATEGORY_SCALE_STEPS,
+    RANKING_TOPICS,
     TOPIC_TAGS_CACHE_KEY,
     TOPIC_TAGS_CACHE_TIMEOUT,
     USER_LEVELS,
@@ -159,6 +160,72 @@ def get_categories_stats(user):
         "scale_max": get_scale_max(max((row["stories_read"] for row in rows), default=0)),
         "categories": rows,
     }
+
+
+def get_ranking_stats(user):
+    """
+    Ranking of a user: global position by points and by average score among every
+    active user, and position in their RANKING_TOPICS best topics (UserPoints). A
+    position is the number of users strictly ahead plus one, so ties share it.
+    """
+    from apps.attempts.models import UserPoints
+    from apps.users.models import CustomUser
+
+    # One scan of the users table for the total and both positions.
+    counts = CustomUser.objects.filter(is_active=True).aggregate(
+        total=Count("id"),
+        ahead_points=Count("id", filter=Q(points__gt=user.points)),
+        ahead_average=Count("id", filter=Q(average_score__gt=user.average_score)),
+    )
+    total_users = counts["total"]
+
+    # Only the user's best topics; position and topic size go as correlated subqueries
+    # on those rows, using the (category, -total_points) index.
+    same_topic = UserPoints.objects.filter(category=OuterRef("category"), total_points__gt=0).order_by()
+    topics = (
+        UserPoints.objects.filter(user=user, total_points__gt=0)
+        .annotate(
+            ahead=Coalesce(
+                Subquery(
+                    same_topic.filter(total_points__gt=OuterRef("total_points"))
+                    .values("category")
+                    .annotate(n=Count("id"))
+                    .values("n")
+                ),
+                0,
+            ),
+            topic_total=Subquery(same_topic.values("category").annotate(n=Count("id")).values("n")),
+        )
+        .order_by("-total_points", "category_id")
+        .values("category_id", "category__title", "total_points", "ahead", "topic_total")[:RANKING_TOPICS]
+    )
+
+    return {
+        "total_users": total_users,
+        "points": get_rank(user.points, counts["ahead_points"], total_users),
+        "average_score": get_rank(round(user.average_score, 1), counts["ahead_average"], total_users),
+        "topics": [
+            {
+                "id": topic["category_id"],
+                "name": topic["category__title"],
+                **get_rank(topic["total_points"], topic["ahead"], topic["topic_total"]),
+                "total": topic["topic_total"],
+            }
+            for topic in topics
+        ],
+    }
+
+
+def get_rank(value, ahead, total):
+    """
+    Position (users ahead plus one) and the top percentage it represents. A value of 0
+    means no data yet (no points, no assessments): every such user would tie for a
+    position they did not earn, so all fields are None instead.
+    """
+    if not value:
+        return {"value": None, "rank": None, "top_pct": None}
+    rank = ahead + 1
+    return {"value": value, "rank": rank, "top_pct": round(rank / total * 100, 1) if total else None}
 
 
 def get_scale_max(value):

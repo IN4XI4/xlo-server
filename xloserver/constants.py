@@ -64,6 +64,9 @@ ACTIVITY_HEATMAP_DAYS = 182
 # most read category (doubling after the last step).
 CATEGORY_SCALE_STEPS = [10, 25, 50, 100, 200, 500, 1000]
 
+# Profile ranking: how many of the user's best topics are ranked.
+RANKING_TOPICS = 6
+
 # Category (TopicTag) list shared by every profile; invalidated on TopicTag save/delete.
 TOPIC_TAGS_CACHE_KEY = "base:topic_tags"
 TOPIC_TAGS_CACHE_TIMEOUT = 60 * 60 * 24
