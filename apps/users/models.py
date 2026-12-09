@@ -106,6 +106,13 @@ class CustomUser(AbstractUser):
     REQUIRED_FIELDS = []
     objects = MrvUserManager()
 
+    class Meta(AbstractUser.Meta):
+        # Rankings: ordering and counting users by points or average score.
+        indexes = [
+            models.Index(fields=["points"], name="users_customuser_points_idx"),
+            models.Index(fields=["average_score"], name="users_customuser_avg_idx"),
+        ]
+
 
 @receiver(post_save, sender=settings.AUTH_USER_MODEL)
 def create_auth_token(sender, instance=None, created=False, **kwargs):

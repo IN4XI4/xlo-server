@@ -50,6 +50,10 @@ class UserPoints(models.Model):
     class Meta:
         unique_together = ("user", "category")
         verbose_name_plural = "User Points"
+        indexes = [
+            # Per-topic rankings: users of a topic ordered or counted by points.
+            models.Index(fields=["category", "-total_points"], name="attempts_up_cat_points_idx"),
+        ]
 
     def __str__(self):
         return f"{self.user.email} - {self.category.title} - {self.total_points} points"

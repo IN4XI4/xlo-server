@@ -50,12 +50,13 @@ from apps.users.utils import (
     get_activity_stats,
     get_categories_stats,
     get_profile_stats,
+    get_ranking_stats,
 )
 
 
 CATALOG_CACHE_TIMEOUT = 60 * 60 * 24  # 24h; invalidated early via post_save/post_delete signals
 PROFILE_STATS_DAYS = 90
-PROFILE_ACTIVITY_CACHE_TIMEOUT = 60 * 5  # 5 min, for activity and categories; new data shows up once it expires
+PROFILE_ACTIVITY_CACHE_TIMEOUT = 60 * 5  # 5 min, for activity, categories and ranking; new data shows up once it expires
 
 
 class CountryListView(APIView):
@@ -320,6 +321,26 @@ class UserViewSet(viewsets.ModelViewSet):
         user = get_object_or_404(CustomUser, pk=pk, is_active=True)
         data = cache.get_or_set(
             f"users:categories:{user.pk}", lambda: get_categories_stats(user), PROFILE_ACTIVITY_CACHE_TIMEOUT
+        )
+        return Response(data)
+
+    @action(
+        detail=True,
+        methods=["get"],
+        url_path="ranking",
+        permission_classes=[IsAuthenticated],
+        throttle_classes=[ScopedRateThrottle],
+        throttle_scope="profile_ranking",
+    )
+    def ranking(self, request, pk=None):
+        """
+        Return the ranking summary of any active user (global by points and by average
+        score, and their best topics). Any authenticated user can see it; cached for a
+        few minutes.
+        """
+        user = get_object_or_404(CustomUser, pk=pk, is_active=True)
+        data = cache.get_or_set(
+            f"users:ranking:{user.pk}", lambda: get_ranking_stats(user), PROFILE_ACTIVITY_CACHE_TIMEOUT
         )
         return Response(data)
 
