@@ -2,6 +2,7 @@ import json
 import random
 
 
+from django.core.files.storage import default_storage
 from django.db import transaction
 from django.db.models import F, OuterRef, Subquery, Q
 from django.utils import timezone
@@ -76,6 +77,34 @@ def safe_json_loads(value, default=None):
         return json.loads(value)
     except (TypeError, json.JSONDecodeError):
         return default
+
+
+BLOCK_FILE_FIELDS = ("image", "image_2", "audio")
+
+
+class StoryFullValidationError(Exception):
+    """Aborts a create/update-story-full transaction, carrying the error payload and HTTP status."""
+
+    def __init__(self, errors, status_code=status.HTTP_400_BAD_REQUEST):
+        super().__init__(errors)
+        self.errors = errors
+        self.status_code = status_code
+
+
+def delete_stored_files(file_names):
+    for name in file_names:
+        try:
+            default_storage.delete(name)
+        except Exception:
+            pass
+
+
+def block_file_names(blocks):
+    """Returns the stored file names (image, image_2, audio) of the given blocks queryset."""
+    names = []
+    for row in blocks.values_list(*BLOCK_FILE_FIELDS):
+        names.extend(name for name in row if name)
+    return names
 
 
 class StoriesPagination(PageNumberPagination):
@@ -323,6 +352,7 @@ class StoriesViewSet(viewsets.ModelViewSet):
                     "content_class": block.content_class,
                     "image": request.build_absolute_uri(block.image.url) if block.image else None,
                     "image_2": request.build_absolute_uri(block.image_2.url) if block.image_2 else None,
+                    "audio": request.build_absolute_uri(block.audio.url) if block.audio else None,
                     "options": block.options,
                 }
                 for block in blocks
@@ -361,55 +391,76 @@ class StoriesViewSet(viewsets.ModelViewSet):
             "spaces": spaces_list,
         }
         story_serializer = StorySerializer(data=story_data)
-        if story_serializer.is_valid():
-            story = story_serializer.save(user=request.user, is_active=True)
-            if "image" in request.FILES:
-                story.image = request.FILES["image"]
-                story.save()
-        else:
-            return Response(story_serializer.errors, status=status.HTTP_400_BAD_REQUEST)
-        cards_keys = [key for key in request.data.keys() if key.startswith("cards[")]
-        cards_count = len(set(key.split("[")[1].split("]")[0] for key in cards_keys))
-        for card_index in range(cards_count):
-            card_data = {
-                "story": story.id,
-                "title": request.data.get(f"cards[{card_index}].cardTitle"),
-                "soft_skill": request.data.get(f"cards[{card_index}].selectedSoftSkill"),
-                "mentor": request.data.get(f"cards[{card_index}].selectedMentor"),
-            }
-            card_serializer = CardSerializer(data=card_data)
-            if card_serializer.is_valid():
-                card = card_serializer.save()
-            else:
-                return Response(card_serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+        # The rollback reverts the database but not the files already written to disk:
+        # track them here so they can be deleted if the creation fails.
+        saved_files = []
+        try:
+            with transaction.atomic():
+                if not story_serializer.is_valid():
+                    raise StoryFullValidationError(story_serializer.errors)
+                story = story_serializer.save(user=request.user, is_active=True)
+                if "image" in request.FILES:
+                    story.image = request.FILES["image"]
+                    story.save()
+                    saved_files.append(story.image.name)
 
-            blocks_keys = [key for key in request.data.keys() if key.startswith(f"cards[{card_index}].blocks[")]
-            blocks_count = len(set(key.split("[")[2].split("]")[0] for key in blocks_keys))
-            for block_index in range(blocks_count):
-                block_data = {
-                    "card": card.id,
-                    "content": request.data.get(f"cards[{card_index}].blocks[{block_index}].content"),
-                    "content_2": request.data.get(f"cards[{card_index}].blocks[{block_index}].content_2"),
-                    "block_class": request.data.get(f"cards[{card_index}].blocks[{block_index}].blockType"),
-                    "quoted_by": request.data.get(f"cards[{card_index}].blocks[{block_index}].quoted_by"),
-                    "block_color": request.data.get(f"cards[{card_index}].blocks[{block_index}].block_color"),
-                    "content_class": request.data.get(f"cards[{card_index}].blocks[{block_index}].content_class"),
-                    "title": request.data.get(f"cards[{card_index}].blocks[{block_index}].title"),
-                    "order": request.data.get(f"cards[{card_index}].blocks[{block_index}].order"),
-                    "options": safe_json_loads(request.data.get(f"cards[{card_index}].blocks[{block_index}].options")),
-                }
-                if f"cards[{card_index}].blocks[{block_index}].image" in request.FILES:
-                    block_data["image"] = request.FILES[f"cards[{card_index}].blocks[{block_index}].image"]
-                if f"cards[{card_index}].blocks[{block_index}].image_2" in request.FILES:
-                    block_data["image_2"] = request.FILES[f"cards[{card_index}].blocks[{block_index}].image_2"]
-                block_serializer = BlockSerializer(data=block_data)
-                if block_serializer.is_valid():
-                    block_serializer.save()
-                else:
-                    return Response(block_serializer.errors, status=status.HTTP_400_BAD_REQUEST)
-        # Send to interested users:
-        send_new_stories_email.delay(story.topic.id)
+                cards_keys = [key for key in request.data.keys() if key.startswith("cards[")]
+                cards_count = len(set(key.split("[")[1].split("]")[0] for key in cards_keys))
+                for card_index in range(cards_count):
+                    card_data = {
+                        "story": story.id,
+                        "title": request.data.get(f"cards[{card_index}].cardTitle"),
+                        "soft_skill": request.data.get(f"cards[{card_index}].selectedSoftSkill"),
+                        "mentor": request.data.get(f"cards[{card_index}].selectedMentor"),
+                    }
+                    card_serializer = CardSerializer(data=card_data)
+                    if not card_serializer.is_valid():
+                        raise StoryFullValidationError(card_serializer.errors)
+                    card = card_serializer.save()
+                    self.create_blocks(request, card, card_index, saved_files)
+
+                # Only notify users once the story is actually committed.
+                topic_id = story.topic_id
+                if topic_id:
+                    transaction.on_commit(lambda: send_new_stories_email.delay(topic_id))
+        except StoryFullValidationError as e:
+            delete_stored_files(saved_files)
+            return Response(e.errors, status=e.status_code)
+        except Exception:
+            delete_stored_files(saved_files)
+            raise
         return Response(story_serializer.data, status=status.HTTP_201_CREATED)
+
+    def create_blocks(self, request, card, card_index, saved_files):
+        blocks_keys = [key for key in request.data.keys() if key.startswith(f"cards[{card_index}].blocks[")]
+        blocks_count = len(set(key.split("[")[2].split("]")[0] for key in blocks_keys))
+        for block_index in range(blocks_count):
+            prefix = f"cards[{card_index}].blocks[{block_index}]"
+            block_data = {
+                "card": card.id,
+                "content": request.data.get(f"{prefix}.content"),
+                "content_2": request.data.get(f"{prefix}.content_2"),
+                "block_class": request.data.get(f"{prefix}.blockType"),
+                "quoted_by": request.data.get(f"{prefix}.quoted_by"),
+                "block_color": request.data.get(f"{prefix}.block_color"),
+                "content_class": request.data.get(f"{prefix}.content_class"),
+                "title": request.data.get(f"{prefix}.title"),
+                "order": request.data.get(f"{prefix}.order"),
+                "options": safe_json_loads(request.data.get(f"{prefix}.options")),
+            }
+            for file_field in BLOCK_FILE_FIELDS:
+                if f"{prefix}.{file_field}" in request.FILES:
+                    block_data[file_field] = request.FILES[f"{prefix}.{file_field}"]
+
+            block_serializer = BlockSerializer(data=block_data)
+            if not block_serializer.is_valid():
+                raise StoryFullValidationError(block_serializer.errors)
+            block = block_serializer.save()
+
+            for file_field in BLOCK_FILE_FIELDS:
+                stored = getattr(block, file_field)
+                if stored:
+                    saved_files.append(stored.name)
 
     @action(detail=False, methods=["post"], url_path="create-story-full-json", parser_classes=[JSONParser])
     def create_story_full_json(self, request):
@@ -445,98 +496,132 @@ class StoriesViewSet(viewsets.ModelViewSet):
             "language": data.get("language"),
             "spaces": spaces_list,
         }
-        if story.image and not request.FILES.get("image"):
-            if not request.data.get("image"):
-                story.image = None
-        elif "image" in request.FILES:
-            story_data["image"] = request.FILES["image"]
-        story_serializer = StorySerializer(story, data=story_data, partial=True)
-        if story_serializer.is_valid():
-            story.edited_time = timezone.now()
-            story = story_serializer.save()
-        else:
-            return Response(story_serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+        # saved_files: files written by this request, deleted if the update fails.
+        # replaced_files: files no longer referenced (replaced, cleared or deleted), deleted only after commit.
+        saved_files = []
+        replaced_files = []
+        try:
+            with transaction.atomic():
+                new_image = request.FILES.get("image")
+                if new_image:
+                    if story.image:
+                        replaced_files.append(story.image.name)
+                    story_data["image"] = new_image
+                elif story.image and not request.data.get("image"):
+                    replaced_files.append(story.image.name)
+                    story.image = None
 
-        cards_keys = [key for key in request.data.keys() if key.startswith("cards[")]
-        cards_count = len(set(key.split("[")[1].split("]")[0] for key in cards_keys))
-        existing_card_ids = []
+                story_serializer = StorySerializer(story, data=story_data, partial=True)
+                if not story_serializer.is_valid():
+                    raise StoryFullValidationError(story_serializer.errors)
+                story.edited_time = timezone.now()
+                story = story_serializer.save()
+                if new_image:
+                    saved_files.append(story.image.name)
 
-        for card_index in range(cards_count):
-            card_id = request.data.get(f"cards[{card_index}].id")
-            card_data = {
-                "story": story.id,
-                "title": request.data.get(f"cards[{card_index}].cardTitle"),
-                "soft_skill": request.data.get(f"cards[{card_index}].selectedSoftSkill"),
-                "mentor": request.data.get(f"cards[{card_index}].selectedMentor"),
-            }
-            if card_id:
-                try:
-                    card = Card.objects.get(id=card_id, story=story)
-                    card_serializer = CardSerializer(card, data=card_data, partial=True)
-                    existing_card_ids.append(card_id)
-                except Card.DoesNotExist:
-                    return Response({"error": f"Card with ID {card_id} not found."}, status=status.HTTP_404_NOT_FOUND)
-            else:
-                card_serializer = CardSerializer(data=card_data)
+                cards_keys = [key for key in request.data.keys() if key.startswith("cards[")]
+                cards_count = len(set(key.split("[")[1].split("]")[0] for key in cards_keys))
+                existing_card_ids = []
 
-            if card_serializer.is_valid():
-                card = card_serializer.save()
-                existing_card_ids.append(card.id)
-            else:
-                return Response(card_serializer.errors, status=status.HTTP_400_BAD_REQUEST)
-            self.handle_blocks(request, card, card_index)
+                for card_index in range(cards_count):
+                    card_id = request.data.get(f"cards[{card_index}].id")
+                    card_data = {
+                        "story": story.id,
+                        "title": request.data.get(f"cards[{card_index}].cardTitle"),
+                        "soft_skill": request.data.get(f"cards[{card_index}].selectedSoftSkill"),
+                        "mentor": request.data.get(f"cards[{card_index}].selectedMentor"),
+                    }
+                    if card_id:
+                        try:
+                            card = Card.objects.get(id=card_id, story=story)
+                        except Card.DoesNotExist:
+                            raise StoryFullValidationError(
+                                {"error": f"Card with ID {card_id} not found."}, status.HTTP_404_NOT_FOUND
+                            )
+                        card_serializer = CardSerializer(card, data=card_data, partial=True)
+                    else:
+                        card_serializer = CardSerializer(data=card_data)
 
-        Card.objects.filter(story=story).exclude(id__in=existing_card_ids).delete()
+                    if not card_serializer.is_valid():
+                        raise StoryFullValidationError(card_serializer.errors)
+                    card = card_serializer.save()
+                    existing_card_ids.append(card.id)
+                    self.handle_blocks(request, card, card_index, saved_files, replaced_files)
+
+                removed_cards = Card.objects.filter(story=story).exclude(id__in=existing_card_ids)
+                replaced_files.extend(block_file_names(Block.objects.filter(card__in=removed_cards)))
+                removed_cards.delete()
+
+                # A new upload may reuse the exact name of a stale reference whose file was already gone.
+                files_to_delete = [name for name in replaced_files if name not in saved_files]
+                transaction.on_commit(lambda: delete_stored_files(files_to_delete))
+        except StoryFullValidationError as e:
+            delete_stored_files(saved_files)
+            return Response(e.errors, status=e.status_code)
+        except Exception:
+            delete_stored_files(saved_files)
+            raise
         return Response(story_serializer.data, status=status.HTTP_200_OK)
 
-    def handle_blocks(self, request, card, card_index):
+    def handle_blocks(self, request, card, card_index, saved_files, replaced_files):
         blocks_keys = [key for key in request.data.keys() if key.startswith(f"cards[{card_index}].blocks[")]
         blocks_count = len(set(key.split("[")[2].split("]")[0] for key in blocks_keys))
         existing_block_ids = []
         for block_index in range(blocks_count):
-            block_id = request.data.get(f"cards[{card_index}].blocks[{block_index}].id")
+            prefix = f"cards[{card_index}].blocks[{block_index}]"
+            block_id = request.data.get(f"{prefix}.id")
             block_data = {
                 "card": card.id,
-                "content": request.data.get(f"cards[{card_index}].blocks[{block_index}].content"),
-                "content_2": request.data.get(f"cards[{card_index}].blocks[{block_index}].content_2"),
-                "block_class": request.data.get(f"cards[{card_index}].blocks[{block_index}].blockType"),
-                "quoted_by": request.data.get(f"cards[{card_index}].blocks[{block_index}].quoted_by"),
-                "block_color": request.data.get(f"cards[{card_index}].blocks[{block_index}].block_color"),
-                "content_class": request.data.get(f"cards[{card_index}].blocks[{block_index}].content_class"),
-                "title": request.data.get(f"cards[{card_index}].blocks[{block_index}].title"),
-                "order": request.data.get(f"cards[{card_index}].blocks[{block_index}].order"),
-                "options": safe_json_loads(request.data.get(f"cards[{card_index}].blocks[{block_index}].options")),
+                "content": request.data.get(f"{prefix}.content"),
+                "content_2": request.data.get(f"{prefix}.content_2"),
+                "block_class": request.data.get(f"{prefix}.blockType"),
+                "quoted_by": request.data.get(f"{prefix}.quoted_by"),
+                "block_color": request.data.get(f"{prefix}.block_color"),
+                "content_class": request.data.get(f"{prefix}.content_class"),
+                "title": request.data.get(f"{prefix}.title"),
+                "order": request.data.get(f"{prefix}.order"),
+                "options": safe_json_loads(request.data.get(f"{prefix}.options")),
             }
-            image_file = request.FILES.get(f"cards[{card_index}].blocks[{block_index}].image")
-            image_2_file = request.FILES.get(f"cards[{card_index}].blocks[{block_index}].image_2")
-            if image_file:
-                block_data["image"] = image_file
-            if image_2_file:
-                block_data["image_2"] = image_2_file
+
+            block = None
             if block_id:
                 try:
                     block = Block.objects.get(id=block_id, card=card)
-                    image_value = request.data.get(f"cards[{card_index}].blocks[{block_index}].image")
-                    if not image_file and not image_value:
-                        block.image = None
-
-                    image_2_value = request.data.get(f"cards[{card_index}].blocks[{block_index}].image_2")
-                    if not image_2_file and not image_2_value:
-                        block.image_2 = None
-
-                    block_serializer = BlockSerializer(block, data=block_data, partial=True)
                 except Block.DoesNotExist:
-                    return Response({"error": f"Block with ID {block_id} not found."}, status=status.HTTP_404_NOT_FOUND)
+                    raise StoryFullValidationError(
+                        {"error": f"Block with ID {block_id} not found."}, status.HTTP_404_NOT_FOUND
+                    )
+
+            uploaded_fields = []
+            for file_field in BLOCK_FILE_FIELDS:
+                uploaded = request.FILES.get(f"{prefix}.{file_field}")
+                current = getattr(block, file_field) if block else None
+                if uploaded:
+                    # New file: replaces the current one, if any.
+                    block_data[file_field] = uploaded
+                    uploaded_fields.append(file_field)
+                    if current:
+                        replaced_files.append(current.name)
+                elif block and current and not request.data.get(f"{prefix}.{file_field}"):
+                    # Neither a file nor the current URL was sent: the file was removed.
+                    replaced_files.append(current.name)
+                    setattr(block, file_field, None)
+
+            if block:
+                block_serializer = BlockSerializer(block, data=block_data, partial=True)
             else:
                 block_serializer = BlockSerializer(data=block_data, context={"request": request})
 
-            if block_serializer.is_valid():
-                block = block_serializer.save()
-                existing_block_ids.append(block.id)
-            else:
-                return Response(block_serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+            if not block_serializer.is_valid():
+                raise StoryFullValidationError(block_serializer.errors)
+            block = block_serializer.save()
+            existing_block_ids.append(block.id)
+            for file_field in uploaded_fields:
+                saved_files.append(getattr(block, file_field).name)
 
-        Block.objects.filter(card=card).exclude(id__in=existing_block_ids).delete()
+        removed_blocks = Block.objects.filter(card=card).exclude(id__in=existing_block_ids)
+        replaced_files.extend(block_file_names(removed_blocks))
+        removed_blocks.delete()
 
 
 class CardsViewSet(viewsets.ModelViewSet):
