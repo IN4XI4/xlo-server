@@ -7,6 +7,7 @@ from django.contrib.contenttypes.fields import GenericForeignKey, GenericRelatio
 from apps.users.models import CustomUser, ProfileColor
 from apps.spaces.models import Space
 from apps.base.models import Topic, SoftSkill, Mentor
+from apps.base.validators import audio_file_size, audio_extension_validator
 
 
 class Like(models.Model):
@@ -166,6 +167,7 @@ class Block(models.Model):
         (12, "REFLECTION"),
         (13, "ILLUSTRATION"),
         (14, "MULTICHOICE"),
+        (15, "AUDIO"),
     ]
 
     card = models.ForeignKey(Card, on_delete=models.CASCADE)
@@ -176,6 +178,12 @@ class Block(models.Model):
     content_2 = models.TextField(blank=True, null=True)
     image = models.ImageField(upload_to=block_image_upload_path, blank=True, null=True)
     image_2 = models.ImageField(upload_to=block_image_upload_path, blank=True, null=True)
+    audio = models.FileField(
+        upload_to=block_image_upload_path,
+        validators=[audio_file_size, audio_extension_validator],
+        blank=True,
+        null=True,
+    )
     quoted_by = models.CharField(max_length=70, blank=True, null=True)
     block_color = models.ForeignKey(ProfileColor, null=True, blank=True, on_delete=models.SET_NULL)
     order = models.IntegerField(default=0, blank=True)
