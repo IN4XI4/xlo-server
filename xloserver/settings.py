@@ -182,6 +182,7 @@ REST_FRAMEWORK = {
         "profile_activity": "30/min",
         "profile_categories": "30/min",
         "profile_ranking": "30/min",
+        "profile_stories": "30/min",
     },
 }
 # Internationalization
