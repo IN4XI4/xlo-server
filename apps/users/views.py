@@ -9,7 +9,7 @@ from django.core.cache import cache
 from django.core.mail import send_mail
 from django.core.exceptions import ObjectDoesNotExist
 from django.core.files.storage import default_storage
-from django.db.models import F, Q
+from django.db.models import F, IntegerField, OuterRef, Q, Subquery
 from django.shortcuts import get_object_or_404
 from django.utils.timezone import now
 from django_countries import countries
@@ -24,7 +24,7 @@ from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.views import APIView
 
-from apps.blog.models import Like, Story, Comment, UserStoryView
+from apps.blog.models import Card, Like, Story, Comment, UserStoryView
 
 from apps.users.models import CustomUser, ProfileColor, Experience, Gender, UserBadge, Follow
 from apps.users.permissions import UserPermissions, FollowPermissions
@@ -41,6 +41,7 @@ from apps.users.serializers import (
     UserProfileDetailSerializer,
     OwnerUserProfileSerializer,
     PublicUserSerializer,
+    ProfileStorySerializer,
     UserBadgeSerializer,
     FollowSerializer,
 )
@@ -57,6 +58,20 @@ from apps.users.utils import (
 CATALOG_CACHE_TIMEOUT = 60 * 60 * 24  # 24h; invalidated early via post_save/post_delete signals
 PROFILE_STATS_DAYS = 90
 PROFILE_ACTIVITY_CACHE_TIMEOUT = 60 * 5  # 5 min, for activity, categories and ranking; new data shows up once it expires
+PROFILE_STORIES_ORDERINGS = ("-created_time", "-views_count", "-likes_count", "-comments_count")
+
+
+class SubqueryCount(Subquery):
+    """COUNT(*) of a correlated subquery."""
+
+    template = "(SELECT COUNT(*) FROM (%(subquery)s) _count)"
+    output_field = IntegerField()
+
+
+class ProfileStoriesPagination(PageNumberPagination):
+    page_size = 10
+    page_size_query_param = "page_size"
+    max_page_size = 50
 
 
 class CountryListView(APIView):
@@ -343,6 +358,43 @@ class UserViewSet(viewsets.ModelViewSet):
             f"users:ranking:{user.pk}", lambda: get_ranking_stats(user), PROFILE_ACTIVITY_CACHE_TIMEOUT
         )
         return Response(data)
+
+    @action(
+        detail=True,
+        methods=["get"],
+        url_path="stories",
+        permission_classes=[AllowAny],
+        throttle_classes=[ScopedRateThrottle],
+        throttle_scope="profile_stories",
+    )
+    def stories(self, request, pk=None):
+        """Paginated stories of a user for the profile table, filtered by viewer."""
+        user = get_object_or_404(CustomUser, pk=pk, is_active=True)
+
+        queryset = Story.objects.filter(user=user, is_active=True)
+        if not request.user.is_authenticated:
+            queryset = queryset.filter(is_private=False, free_access=True)
+        elif request.user.pk != user.pk:
+            queryset = queryset.filter(is_private=False)
+
+        story_content_type = ContentType.objects.get_for_model(Story)
+        queryset = queryset.select_related("topic").annotate(
+            likes_count=SubqueryCount(
+                Like.objects.filter(content_type=story_content_type, object_id=OuterRef("pk"), liked=True)
+            ),
+            comments_count=SubqueryCount(Comment.objects.filter(story=OuterRef("pk"), is_active=True)),
+            cards_count=SubqueryCount(Card.objects.filter(story=OuterRef("pk"))),
+        )
+
+        ordering = request.query_params.get("ordering")
+        if ordering not in PROFILE_STORIES_ORDERINGS:
+            ordering = "-created_time"
+        queryset = queryset.order_by(ordering, "-id")
+
+        paginator = ProfileStoriesPagination()
+        page = paginator.paginate_queryset(queryset, request, view=self)
+        serializer = ProfileStorySerializer(page, many=True, context={"request": request})
+        return paginator.get_paginated_response(serializer.data)
 
     @action(detail=False, methods=["put"])
     def update_password(self, request):

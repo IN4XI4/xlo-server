@@ -83,7 +83,7 @@ BLOCK_FILE_FIELDS = ("image", "image_2", "audio")
 
 
 class StoryFullValidationError(Exception):
-    """Aborts a create/update-story-full transaction, carrying the error payload and HTTP status."""
+    """Aborts a story-full transaction with an error response."""
 
     def __init__(self, errors, status_code=status.HTTP_400_BAD_REQUEST):
         super().__init__(errors)
@@ -100,7 +100,7 @@ def delete_stored_files(file_names):
 
 
 def block_file_names(blocks):
-    """Returns the stored file names (image, image_2, audio) of the given blocks queryset."""
+    """Stored file names of the given blocks."""
     names = []
     for row in blocks.values_list(*BLOCK_FILE_FIELDS):
         names.extend(name for name in row if name)

@@ -418,11 +418,41 @@ class OwnerUserProfileSerializer(UserProfileDetailSerializer):
             "spaces_count",
         ]
 
+    def get_stories_count(self, obj):
+        return obj.stories.filter(is_active=True).count()
+
     def get_attempts_count(self, obj):
         return obj.attempts.filter(is_finished=True).count()
 
     def get_spaces_count(self, obj):
         return Space.objects.filter(Q(owner=obj) | Q(admins=obj) | Q(members=obj)).distinct().count()
+
+
+class ProfileStorySerializer(serializers.ModelSerializer):
+    """Row of the profile stories table; counters come annotated."""
+
+    topic_title = serializers.ReadOnlyField(source="topic.title")
+    views_count = serializers.IntegerField(read_only=True)
+    likes_count = serializers.IntegerField(read_only=True)
+    comments_count = serializers.IntegerField(read_only=True)
+    cards_count = serializers.IntegerField(read_only=True)
+
+    class Meta:
+        model = Story
+        fields = [
+            "id",
+            "title",
+            "slug",
+            "image",
+            "topic_title",
+            "language",
+            "is_private",
+            "created_time",
+            "views_count",
+            "likes_count",
+            "comments_count",
+            "cards_count",
+        ]
 
 
 class PublicUserSerializer(ProfileCountsMixin, serializers.ModelSerializer):
